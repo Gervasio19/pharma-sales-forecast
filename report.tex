@@ -1,0 +1,428 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage[section]{placeins}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\renewcommand{\arraystretch}{1.15}
+
+\title{\textbf{Daily Sales Forecast for a European Pharmacy Chain}\\[2pt]
+\large FPT FAI.ABC -- Data Scientist Technical Test}
+\author{Nguyen Minh Duc}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-6mm}
+
+% =====================================================================
+\section{Executive summary}
+
+\begin{itemize}
+  \item \textbf{Revenue grew 7.7\%} year on year (equal 365-day windows), from 491.9M to 529.8M EUR. The 48 items sold throughout both years grew 6.0\%. Eight items launched in April--May 2018 brought in 75.3M EUR (14.2\% of the last 12 months' revenue), which more than offset the 56.7M EUR lost on items that were not sold throughout both years.
+  \item \textbf{Sales are seasonal.} Revenue peaks in May--July in both years and is lowest in December. The forecast window (31 March -- 29 April 2019) is the start of the seasonal rise.
+  \item \textbf{Calendar effects are large.} On Christmas Eve, New Year's Eve and Holy Saturday only 15--21 stores trade and volume falls to 15--38\% of normal. Holy Saturday 2019 (20 April) falls inside the forecast window, and the model reduces that day to 43\% of an average day.
+  \item \textbf{The data is clean in structure but contains business anomalies}: zero prices from a pricing error, seven stores closed on the same day, and some store--item pairs whose quantities look like fixed batch orders rather than retail sales.
+  \item \textbf{Forecast.} I forecast the 10 highest-revenue items that can be forecast reliably (26.8\% of revenue) with one LightGBM model. In a three-month backtest its error (WAPE) is 17.8\%, against 21.1\% for the best simple baseline, a 15.8\% reduction. The forecast for the next 30 days is 435,123 units, +4.2\% on the last 30 days and +12.2\% on the same period last year.
+\end{itemize}
+
+% =====================================================================
+\section{Data and approach}
+
+The data has 397,774 rows of daily sales by store and item from 15 March 2017 to 30 March 2019: 48 stores, 83 items in 7 categories. The target is \texttt{qty} summed over all stores for each item and day (ITEM/DAY).
+
+\textbf{Top-down questions.} Before modelling I asked what would help the business owner most:
+\begin{itemize}
+  \item \emph{Which analysis benefits the business?} Where revenue comes from (items, categories, new products), how strong the seasonal and calendar patterns are, and how store openings and closures change totals. These drive stock planning, which is what a daily forecast is for.
+  \item \emph{Use all the data?} Yes. Two years are the minimum to see one full yearly cycle, and the April forecast depends on what happened in April 2018. Growth figures compare two equal 365-day windows.
+  \item \emph{Use all the variables?} \texttt{store} is not needed for the ITEM/DAY target, but I used it to find store closures, partial trading days and batch-like orders, and to build a store-coverage feature. \texttt{item\_category} is used for insights. \texttt{unit\_price} is used as a model input, since the brief says prices are known in advance. I did not use \texttt{store\_master} (optional): with 48 anonymised stores, location adds little within the time available. It would matter for regional holidays or weather (Section~\ref{sec:limits}).
+  \item \emph{Add other variables?} Yes: a holiday calendar (Christmas Day closures; Christmas Eve, New Year's Eve and Holy Saturday as ``eve'' days, with Easter computed for any year), the number of stores selling each item, and lagged and seasonal features.
+\end{itemize}
+
+% =====================================================================
+\section{Data issues and how they were handled}
+
+The structure is clean: no missing values, no duplicate store--item--day rows, each item belongs to one category, and the store codes match the store master. The issues are business anomalies (Table~\ref{tab:issues}).
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Data issues found, how they were handled and why.}
+\label{tab:issues}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.6cm} Y >{\raggedright\arraybackslash}p{3.3cm} Y}
+\toprule
+\textbf{Issue} & \textbf{Evidence} & \textbf{Handling} & \textbf{Reason} \\
+\midrule
+Row with qty = 0 & 1 row (23 May 2018, store 76, item 148), also price 0 & Dropped & Junk record; 397,774 $\rightarrow$ 397,773 rows \\
+\midrule
+Zero unit price & 60 further rows on 3 items: 127 (23 May 2018, 1 store), 159 (20--21 May 2018, 10 stores each day), 346 (22--24 Jul 2018, 13 stores each day) & Kept qty; price replaced by the item's median price that day, else its nearest price & Many stores on the same days: a pricing-system error, while quantities are normal \\
+\midrule
+Missing days & 25 Dec 2017 and 25 Dec 2018 have no rows & Flagged as closed; excluded from training & A closure, not zero demand \\
+\midrule
+Partial trading days & 24 Dec, 31 Dec and Holy Saturday (15 Apr 2017, 31 Mar 2018): 15--21 stores open, volume 15--38\% of the 28-day median & Pooled into one ``eve'' flag & Recurs every year; pooling gives enough examples (Holy Saturday alone has two) \\
+\midrule
+One-off drop & 3 Mar 2018: 35 stores, 50\% of median; not a holiday; the matching Saturday in 2019 was normal & Excluded from training & Unpredictable event \\
+\midrule
+Store closures and openings & Store 83 closed May 2017; stores 38, 40--45 (15.9\% of stores) closed on 31 Jan 2018; stores 70, 16, 91 opened Jul--Nov 2018 & Kept; store-coverage feature in the model & They shift item totals; the 7 stores closed together carried only 5.6\% of volume \\
+\midrule
+Items launched or discontinued & 23 items launched late, 16 discontinued (e.g.\ items 43, 295, 296 stop on 31 Jan 2018 with the store closures) & Used in item selection & An item must still be sold and have enough history \\
+\midrule
+Fixed-batch quantities & 13 store--item pairs in 5 stores (70, 91, 32, 83, 53) where one value covers 20--83\% of days. Store 91, item 44: values 65 and 131, and spikes of 196 = 65 + 131 and 262 = 2 $\times$ 131 & Kept in the target; measured per item & Recorded sales, but look like standing orders rather than retail demand \\
+\midrule
+Demand spikes & 516 store--item rows with robust z-score $> 10$; e.g.\ item 156 jumps at 8--11 stores on the same days at normal price & Kept & Genuine demand, not errors \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{anom_daily_total.png}
+\caption{Daily total quantity (top) and number of trading stores (bottom). The drops are Christmas/New Year eves, Holy Saturday and 3 March 2018; the step down on 31 January 2018 is the closure of seven stores.}
+\end{figure}
+
+% =====================================================================
+\section{Business insights}
+
+\textbf{Growth came from new products.} Table~\ref{tab:growth} splits the 37.9M EUR increase. The core range grew 6.0\%. The 2018 launches (items 526, 527, 528, 309, 539 on 29 April 2018; 589, 590, 596 in May 2018; all category 13) added 75.3M EUR, more than the 56.7M EUR lost on items that were not sold throughout both years (discontinued items and items launched during the first year). The range is being renewed successfully, but growth depends on continuing to launch products.
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Revenue growth decomposition (EUR). Y1 = 31 Mar 2017 -- 30 Mar 2018, Y2 = 31 Mar 2018 -- 30 Mar 2019.}
+\label{tab:growth}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Group} & \textbf{Y1} & \textbf{Y2} & \textbf{Change} & \textbf{Growth} \\
+\midrule
+Sold throughout both years (48 items) & 322,923,804 & 342,187,456 & +19,263,653 & +6.0\% \\
+\midrule
+Launched Apr--May 2018 (8 items) & 0 & 75,317,575 & +75,317,575 & -- \\
+\midrule
+Not sold throughout both years & 168,987,433 & 112,270,153 & $-$56,717,280 & $-$33.6\% \\
+\midrule
+\textbf{Total} & \textbf{491,911,237} & \textbf{529,775,184} & \textbf{+37,863,947} & \textbf{+7.7\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Category 13 is the core of the business.} It holds 55.6\% of revenue and grew 8.9\% (Table~\ref{tab:cat}). Category 19 (+24.4\%) and the small category 22 (+36.6\%) grow fastest; categories 14 ($-$4.4\%) and 15 ($-$19.8\%) shrink.
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Revenue by category (EUR), equal 365-day windows.}
+\label{tab:cat}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Category} & \textbf{Y1} & \textbf{Y2} & \textbf{Growth} & \textbf{Share of Y2} \\
+\midrule
+13 & 270,413,152 & 294,459,200 & +8.9\% & 55.6\% \\
+\midrule
+21 & 84,579,482 & 89,225,784 & +5.5\% & 16.8\% \\
+\midrule
+14 & 57,323,994 & 54,803,076 & $-$4.4\% & 10.3\% \\
+\midrule
+17 & 44,636,783 & 48,659,776 & +9.0\% & 9.2\% \\
+\midrule
+19 & 28,423,325 & 35,350,072 & +24.4\% & 6.7\% \\
+\midrule
+22 & 3,607,362 & 4,929,052 & +36.6\% & 0.9\% \\
+\midrule
+15 & 2,927,139 & 2,348,224 & $-$19.8\% & 0.4\% \\
+\midrule
+\textbf{Total} & \textbf{491,911,237} & \textbf{529,775,184} & \textbf{+7.7\%} & \textbf{100\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Revenue is spread across many items.} Of 78 items with sales in the last 12 months, 45 are needed to reach 80\% of revenue and the top 10 make only 28.4\% (Figure~\ref{fig:pareto}). There is no small set of ``hero'' products: a forecast that covers most of the revenue has to cover many items, which favours one model shared by all items.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.78\linewidth]{ins_pareto.png}
+\caption{Revenue share by item rank (bars) and cumulative share (line), last 12 months.}
+\label{fig:pareto}
+\end{figure}
+
+\textbf{Seasonality and weekly pattern.} All major categories peak in May--July (Figure~\ref{fig:season}). Revenue is lowest in December, also low in November and February, with a small rise in January. Stock should therefore be built up from late March. Within the week, Saturday is clearly the weakest day (index 0.82) and Sunday the strongest (1.10); Thursday and Friday are also above average (Figure~\ref{fig:dow}). Low Saturdays are unusual in retail and may reflect shorter Saturday opening hours. This is a question I would put to the business.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{ins_cat_monthly.png}
+\caption{Monthly revenue by category (first and last partial months removed).}
+\label{fig:season}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.62\linewidth]{ins_dow.png}
+\caption{Day-of-week sales index on normal days (1 = average day).}
+\label{fig:dow}
+\end{figure}
+
+\textbf{Store closures and assortment.} The seven stores closed on 31 January 2018 were 15.9\% of the stores trading that month but carried only 5.6\% of volume, and total sales did not visibly fall: the February/January ratio was 0.948 in 2018 against 0.964 in 2019. Part of their demand probably moved to nearby stores. Items are sold in distinct store clusters (13, 12, 11, 6, 5, 2 or 1 stores), so the stores carry different assortments.
+
+% =====================================================================
+\section{Choice of the 10 items}
+
+\textbf{Rule.} The items to forecast should be those where forecast errors cost the most, so I ranked items by revenue over the last 12 months (revenue rather than units, because prices differ by up to about ten times). I then kept only items that can be forecast meaningfully:
+\begin{enumerate}
+  \item still sold in the last 7 days of the data (a discontinued item needs no forecast);
+  \item first sold before 1 March 2018, so the model has seen one April season;
+  \item at most 20\% of the volume from fixed-batch store--item pairs.
+\end{enumerate}
+I did not filter on stability: choosing only smooth items would flatter the error but ignore the volatile, high-value items where a forecast helps most.
+
+\textbf{Result.} The 10 items below are all class A and cover 26.8\% of 12-month revenue. Seven are in category 13, in line with its 55.6\% share. Items ranked 6, 7 and 8 (526, 528, 309) were excluded because they were launched on 29 April 2018 and have no April history; item 408 (rank 10) was excluded because it stopped selling on 25 February 2019.
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Selected items. YoY = last 90 days vs same period a year earlier; CV = coefficient of variation of daily qty; batch = share of volume from fixed-batch pairs.}
+\label{tab:items}
+\begin{tabular}{rrrrrrrr}
+\toprule
+\textbf{Item} & \textbf{Rank} & \textbf{Cat.} & \textbf{Revenue 12m (EUR)} & \textbf{Avg qty/day} & \textbf{YoY} & \textbf{CV} & \textbf{Stores} \\
+\midrule
+186 & 1 & 13 & 23,761,927 & 2,283 & $-$4.8\% & 0.29 & 11 \\
+\midrule
+416 & 2 & 13 & 17,763,951 & 2,038 & +23.7\% & 0.25 & 5 \\
+\midrule
+385 & 3 & 13 & 16,349,858 & 1,667 & +26.7\% & 0.23 & 2 \\
+\midrule
+179 & 4 & 13 & 14,718,814 & 1,317 & +11.5\% & 0.44 & 11 \\
+\midrule
+48 & 5 & 13 & 14,189,538 & 602 & +25.5\% & 0.34 & 2 \\
+\midrule
+163 & 9 & 17 & 12,574,522 & 1,015 & +21.9\% & 0.44 & 11 \\
+\midrule
+410 & 11 & 14 & 11,215,976 & 920 & +39.9\% & 0.31 & 5 \\
+\midrule
+127 & 12 & 13 & 10,957,626 & 684 & $-$13.9\% & 0.41 & 1 \\
+\midrule
+436 & 13 & 13 & 10,663,380 & 1,132 & +15.0\% & 0.26 & 11 \\
+\midrule
+433 & 14 & 21 & 9,690,563 & 952 & +40.0\% & 0.34 & 12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Known risks.} Items 385 and 48 are sold in only two stores and 14--16\% of their volume is batch-like (all from store 91). Item 127 is sold in a single store. Items 179, 163 and 127 are the most volatile. I expect larger errors on these.
+
+% =====================================================================
+\section{Forecast model}
+
+\textbf{Choice.} I compared three approaches rather than assume one: two simple baselines and one global LightGBM model trained on all 10 items together. I chose gradient boosting because it can use the calendar, price and store-coverage inputs that classical models (ETS, ARIMA) handle poorly or not at all; learning across items gives it more data than ten separate models; and it is fast and easy to install on Windows. Deep learning would be over-sized for 10 series of two years. Prophet was avoided because its installation on Windows is fragile.
+
+\textbf{Design.}
+\begin{itemize}
+  \item \emph{Direct 30-day forecast.} Every input for day $t$ uses data from day $t-30$ or earlier. One model forecasts all 30 days at once, errors do not compound, and leakage is ruled out by construction.
+  \item \emph{Relative target.} The model predicts $y = \text{qty}_t / \text{base}_t$, where base is the mean quantity over days $t-57$ to $t-30$; the forecast is $\max(\hat y, 0) \times \text{base}$. Tree models cannot extrapolate a trend, so predicting a ratio to the latest known level lets the forecast follow growth.
+  \item \emph{Loss.} L1 loss with sample weight equal to base. Together this minimises the total absolute error in units, which is exactly what WAPE measures.
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Model inputs (all lagged inputs are divided by base).}
+\label{tab:features}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.2cm} Y}
+\toprule
+\textbf{Feature} & \textbf{Meaning} \\
+\midrule
+r\_lag30, r\_lag35, r\_lag42 & Quantity 30, 35 and 42 days earlier (35 and 42 fall on the same weekday) \\
+\midrule
+r\_lag364, r\_lag371 & Same weekday one year (and one year plus a week) earlier \\
+\midrule
+season\_ratio\_ly & Last year's ratio between the level around $t-364$ and the base window a year earlier: how much demand moved at this time last year \\
+\midrule
+r\_rm7\_l30 & Mean of the latest known week ($t-36$ to $t-30$) \\
+\midrule
+price\_ratio & Price on day $t$ relative to the mean price in the base window \\
+\midrule
+n\_stores\_l30 & Number of stores selling the item (mean over the base window) \\
+\midrule
+dow, month, is\_eve, is\_post & Calendar: weekday, month, eve day, day after a holiday (26 Dec, 1 Jan) \\
+\midrule
+item\_cat & Item identifier (categorical) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Parameters: 500 trees, learning rate 0.03, 15 leaves, at least 20 rows per leaf, 80\% row and column subsampling, L2 penalty 1.0. They were set by hand to keep the trees small for a data set of about 7,000 training rows; they were not tuned on the backtest.
+
+% =====================================================================
+\section{Forecast quality}
+
+\textbf{Method.} Rolling-origin backtest with three 30-day folds (31 Dec 2018 -- 29 Jan 2019, 30 Jan -- 28 Feb 2019, 1 -- 30 Mar 2019). For each fold the model is trained only on data before the fold, exactly as in the real forecast. Two baselines set the bar:
+\begin{itemize}
+  \item \emph{Naive DOW}: average of the same weekday over the last four weeks;
+  \item \emph{YoY growth}: the same weekday a year earlier, scaled by the growth of the last 28 days against the same 28 days a year earlier.
+\end{itemize}
+
+\textbf{Error measure.} I use WAPE $= \sum |y - \hat y| \,/\, \sum y$. It is scale-free, so items of different size can be pooled, it weights large items more (as the business would), it is stable when some days are small (unlike MAPE), and it reads simply: ``on average the forecast is off by X\% of actual sales''. I also report bias $= \sum (\hat y - y) / \sum y$ to show systematic over- or under-forecasting.
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Backtest WAPE and bias (\%). Lower WAPE is better; bias near 0 is better.}
+\label{tab:bt}
+\begin{tabular}{lrrr|rrr}
+\toprule
+ & \multicolumn{3}{c|}{\textbf{WAPE}} & \multicolumn{3}{c}{\textbf{Bias}} \\
+\textbf{Fold} & \textbf{LightGBM} & \textbf{Naive DOW} & \textbf{YoY} & \textbf{LightGBM} & \textbf{Naive DOW} & \textbf{YoY} \\
+\midrule
+31 Dec -- 29 Jan & \textbf{25.9} & 35.5 & 32.9 & $-$12.5 & $-$20.6 & $-$6.0 \\
+\midrule
+30 Jan -- 28 Feb & \textbf{15.9} & 17.2 & 20.2 & $-$5.5 & $-$1.4 & +4.6 \\
+\midrule
+1 -- 30 Mar & 12.0 & \textbf{11.6} & 15.0 & $-$0.4 & $-$5.8 & $-$5.9 \\
+\midrule
+\textbf{Overall} & \textbf{17.8} & 21.1 & 22.4 & & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Backtest WAPE (\%) by item, all three folds.}
+\label{tab:btitem}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+\textbf{Model} & \textbf{186} & \textbf{416} & \textbf{385} & \textbf{179} & \textbf{48} & \textbf{163} & \textbf{410} & \textbf{127} & \textbf{436} & \textbf{433} \\
+\midrule
+Naive DOW & \textbf{20.6} & 18.4 & \textbf{13.2} & 47.3 & 30.6 & 21.5 & 20.4 & \textbf{9.5} & 12.0 & 18.5 \\
+\midrule
+YoY growth & 25.7 & 13.7 & 22.2 & 44.6 & 32.5 & \textbf{14.2} & 18.9 & 12.6 & 13.3 & 23.2 \\
+\midrule
+LightGBM & 20.9 & \textbf{10.9} & 16.6 & \textbf{38.8} & \textbf{25.5} & 15.8 & \textbf{12.8} & 12.7 & \textbf{8.6} & \textbf{13.2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Reading the results.}
+\begin{itemize}
+  \item LightGBM has the lowest overall error, 17.8\% against 21.1\% for the best baseline (a 15.8\% reduction), and is best on 6 of the 10 items.
+  \item January is the hardest month for every model. It contains New Year's Eve, New Year's Day and the January rise, which the model has seen only once, and LightGBM under-forecasts by 12.5\%.
+  \item In March the naive baseline is as good as LightGBM, because February--March has no strong seasonal movement. April does: it is the start of the seasonal rise, which a ``repeat the last four weeks'' rule cannot anticipate, while LightGBM uses last year's seasonal change. This is why I use LightGBM for the forecast even though the two are level in March.
+  \item The YoY baseline collapses on 30 March 2019 (35\% of actual on the 10-item total; zero for items 410 and 416) because the matching day a year earlier, 31 March 2018, was Holy Saturday. Easter moves every year, so copying last year's calendar fails; the explicit eve flag avoids this.
+  \item Item 179 is the weakest (38.8\%). It sold 2,637 and 2,410 units on 5--6 March 2019 and then only 389 and 421 on 7 and 9 March, which looks like a stock-out after a demand spike; the model over-forecast it for the rest of March.
+  \item Item 385 rose through March (weekly mean 1,895 $\rightarrow$ 2,187 $\rightarrow$ 2,306) and the model lagged (1,723 $\rightarrow$ 1,758 $\rightarrow$ 2,034): with inputs at least 30 days old it reacts late to recent changes.
+  \item Item 127 (one store) has very low Saturdays. The model reproduces the pattern but over-forecasts those Saturdays by 30--60\%.
+\end{itemize}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.8\linewidth]{model_backtest.png}
+\caption{Backtest, 1--30 March 2019: actual, LightGBM and YoY baseline per item (WAPE of LightGBM in each title).}
+\end{figure}
+
+\textbf{What drives the model.} The same-weekday lags (r\_lag35 14.6\%, r\_lag42 8.4\% of total gain) capture the weekly rhythm; the yearly-seasonality group (month, r\_lag364, r\_lag371, season\_ratio\_ly) adds up to 38.1\%. Price relative to its recent level contributes 8.5\%, so price changes clearly move sales. The eve flag has a small gain (0.3\%) only because eve days are rare; it is still what produces the drop on 20 April.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.55\linewidth]{feature_importance.png}
+\caption{Feature importance of the final model (share of total gain).}
+\end{figure}
+
+\textbf{No leakage.} All lagged and rolling inputs are shifted by at least 30 days. As a check, all quantities and store counts after a backtest cutoff were changed: no input value changed inside the 30-day test window. Price on day $t$ is used, as the brief allows.
+
+% =====================================================================
+\section{Forecast for 31 March -- 29 April 2019}
+
+\textbf{Assumptions for future inputs.}
+\begin{itemize}
+  \item Price stays at each item's median price of the last 7 days (no planned price changes or promotions known).
+  \item Store coverage stays as it is; no store opens or closes (the model only uses coverage from 30+ days earlier).
+  \item 20 April 2019 (Holy Saturday) is an eve day. No other special days fall in the window; Easter Sunday and Monday were normal trading days in 2017 and 2018.
+  \item Final model: same settings, retrained on all data up to 30 March 2019.
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering\small
+\caption{30-day forecast by item (units) compared with the last 30 days and the same period last year.}
+\label{tab:fc}
+\begin{tabular}{rrrrrr}
+\toprule
+\textbf{Item} & \textbf{Forecast} & \textbf{Last 30 days} & \textbf{Same period LY} & \textbf{vs last 30 d} & \textbf{vs LY} \\
+\midrule
+48 & 20,121 & 24,740 & 15,301 & $-$18.7\% & +31.5\% \\
+\midrule
+127 & 18,948 & 16,841 & 23,566 & +12.5\% & $-$19.6\% \\
+\midrule
+163 & 28,839 & 25,056 & 26,059 & +15.1\% & +10.7\% \\
+\midrule
+179 & 38,108 & 35,749 & 46,522 & +6.6\% & $-$18.1\% \\
+\midrule
+186 & 76,690 & 79,714 & 74,912 & $-$3.8\% & +2.4\% \\
+\midrule
+385 & 66,112 & 63,877 & 47,334 & +3.5\% & +39.7\% \\
+\midrule
+410 & 33,851 & 30,354 & 26,409 & +11.5\% & +28.2\% \\
+\midrule
+416 & 78,124 & 74,720 & 63,273 & +4.6\% & +23.5\% \\
+\midrule
+433 & 34,899 & 31,174 & 24,986 & +11.9\% & +39.7\% \\
+\midrule
+436 & 39,431 & 35,472 & 39,549 & +11.2\% & $-$0.3\% \\
+\midrule
+\textbf{Total} & \textbf{435,123} & \textbf{417,697} & \textbf{387,911} & \textbf{+4.2\%} & \textbf{+12.2\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Sanity checks.}
+\begin{itemize}
+  \item The total is 4.2\% above the last 30 days, consistent with the start of the seasonal rise.
+  \item For 7 of the 10 items the change against last year has the same direction as the item's recent trend (Table~\ref{tab:items}); for example 416 (+23.5\% vs a +23.7\% trend) and 433 (+39.7\% vs +40.0\%). The exceptions are 179 ($-$18.1\% vs +11.5\%), 436 ($-$0.3\% vs +15.0\%) and, marginally, 186 (+2.4\% vs $-$4.8\%). For 179 the base level is pulled down by the suspected stock-out days, so if April 2019 rises as strongly as April 2018 the forecast for 179 may be too low.
+  \item On 20 April the 10-item total drops to 6,345 units against 14,785 on an average day (42.9\%). Item 127, sold in one store, is forecast at zero.
+\end{itemize}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.8\linewidth]{forecast_items.png}
+\caption{Forecast per item (blue) after the last 90 days of actual sales (black); dotted grey: the same period last year, aligned by weekday.}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{forecast_total.png}
+\caption{Total daily quantity of the 10 items: last 90 days and forecast. The dip on 20 April is Holy Saturday.}
+\end{figure}
+
+% =====================================================================
+\section{Limitations and next steps}
+\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Slow reaction to recent changes.} Inputs are at least 30 days old, so the model lags turning points (item 385). Next step: separate models per forecast week, with shorter lags for the first week.
+  \item \textbf{Stock-outs hide true demand.} Sales are capped when shelves are empty (item 179). Stock levels or out-of-stock flags would let the model learn demand rather than sales.
+  \item \textbf{Eve days.} Only five eve days exist in the training data and two of them are Holy Saturdays. The forecast for 20 April (43\% of a normal day) is milder than the 15--38\% seen historically, so it may be too high on that day.
+  \item \textbf{No backtest of an April.} Year-on-year inputs exist only from March 2018, so the seasonal rise itself could not be backtested; the folds cover January--March.
+  \item \textbf{Mild selection bias.} The 10 items were chosen with data up to the end of the series (e.g.\ still selling in the last week), which slightly favours the backtest.
+  \item \textbf{Flat price assumption.} The model shows price matters; the real price and promotion plan for April would improve the forecast.
+  \item \textbf{Point forecasts only.} For stock decisions, quantile forecasts (e.g.\ the 90th percentile, available directly in LightGBM) would give safety-stock levels.
+  \item \textbf{Further work:} tune hyperparameters with time-series cross-validation; extend the model to all items (one global model scales easily); use store locations for regional holidays and weather; forecast new products from similar launched items; and confirm with the business the low-Saturday pattern, the batch-like orders and the 3 March 2018 drop.
+\end{itemize}
+
+% =====================================================================
+\section{Use of AI tools}
+
+Claude (Anthropic) was used as an assistant throughout: to plan the analysis, to draft and debug the Python code, to suggest interpretations of the outputs, and to draft this report. Claude Code was used to cross-check every number in this report independently against the notebook outputs and a recomputation from the raw data, and to set up the repository (e.g.\ the \texttt{.gitignore} file). All code was run, checked and interpreted by me, and all numbers in this report come from my own run of the notebook.
+
+\vspace{4mm}
+\textbf{Deliverables:} \texttt{NguyenMinhDuc\_DS\_Test.ipynb} (code; reads the input from \texttt{c:\textbackslash test\_input\textbackslash}), \texttt{forecast.csv} (300 rows), this report.
+
+\end{document}
