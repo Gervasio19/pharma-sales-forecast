@@ -180,7 +180,7 @@ Not sold throughout both years & 168,987,433 & 112,270,153 & $-$56,717,280 & $-$
 % =====================================================================
 \section{Choice of the 10 items}
 
-\textbf{Rule.} The items to forecast should be those where forecast errors cost the most, so I ranked items by revenue over the last 12 months (revenue rather than units, because average unit prices differ almost ninefold between items, from 7.35 to 65.03 EUR). I then kept only items that can be forecast meaningfully:
+\textbf{Rule.} The items to forecast should be those where forecast errors cost the most, so I ranked items by revenue over the last 12 months (revenue rather than units, because median unit prices differ almost ninefold between items, from 7.35 to 65.03 EUR). I then kept only items that can be forecast meaningfully:
 \begin{enumerate}
   \item still sold in the last 7 days of the data (a discontinued item needs no forecast);
   \item first sold before 1 March 2018, so the model has seen one April season;
@@ -409,7 +409,7 @@ LightGBM & 20.9 & \textbf{10.9} & 16.6 & \textbf{38.8} & \textbf{25.5} & 15.8 & 
 \begin{itemize}
   \item \textbf{Slow reaction to recent changes.} Inputs are at least 30 days old, so the model lags turning points (item 385). Next step: separate models per forecast week, with shorter lags for the first week.
   \item \textbf{Stock-outs hide true demand.} Sales are capped when shelves are empty (item 179). Stock levels or out-of-stock flags would let the model learn demand rather than sales.
-  \item \textbf{Eve days.} The data holds six eve days, two of them Holy Saturdays, but the first (15 April 2017) comes before the 30+ days of history the inputs need, so the model learns from five eve days and only one Holy Saturday. The forecast for 20 April (43\% of a normal day) is milder than the 15--38\% seen historically, so it may be too high on that day.
+  \item \textbf{Eve days.} The data holds six eve days, two of them Holy Saturdays, but the first (15 April 2017) comes before the 43 days of history needed to compute the base level, so the model learns from five eve days and only one Holy Saturday. The forecast for 20 April (43\% of a normal day) is milder than the 15--38\% seen historically, so it may be too high on that day.
   \item \textbf{No backtest of an April.} Year-on-year inputs exist only from March 2018, so the seasonal rise itself could not be backtested; the folds cover January--March.
   \item \textbf{Mild selection bias.} The 10 items were chosen with data up to the end of the series (e.g.\ still selling in the last week), which slightly favours the backtest.
   \item \textbf{Flat price assumption.} The model uses price as an input; the real price and promotion plan for April would improve the forecast.
