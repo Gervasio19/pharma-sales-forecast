@@ -1,5 +1,18 @@
-# Data
+# Data (private – not published)
 data/
+*.csv
+
+# Generated outputs
+forecast.csv
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
 
 # Python
 __pycache__/
@@ -14,5 +27,6 @@ venv/
 .vscode/
 .idea/
 
-# Đề bài
-FPT - Data scientist technical test.pdf
+# Problem statement
+*.pdf
+!report.pdf
